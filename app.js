@@ -465,7 +465,7 @@ function openQuiz(occurrenceId, documentId) {
   const mode = documentId === "all-words" ? "test" : "study";
   const attempt = getAttempts(mode)[occurrenceId];
   const sense = entry.senses[occurrence.senseIndex];
-  state.activeQuiz = { occurrenceId, documentId, mode, answered: Boolean(attempt) };
+  state.activeQuiz = { occurrenceId, documentId, mode, answered: Boolean(attempt), scrollY: window.scrollY };
   state.refreshAfterQuiz = false;
 
   document.querySelector("#quiz-context").textContent = mode === "test" ? "全词测试 · 独立记录" : "文章背诵";
@@ -869,11 +869,24 @@ document.querySelector("#quiz-options").addEventListener("click", (event) => {
 });
 
 quizDialog.addEventListener("close", () => {
+  const quiz = state.activeQuiz;
   state.activeQuiz = null;
   if (state.refreshAfterQuiz) {
     state.refreshAfterQuiz = false;
     renderRoute();
   }
+  if (!quiz) return;
+  setTimeout(() => {
+    window.scrollTo({ top: quiz.scrollY, behavior: "instant" });
+    const target = [...document.querySelectorAll('[data-action="quiz"]')]
+      .find((button) => button.dataset.id === quiz.occurrenceId);
+    if (!target) return;
+    const rect = target.getBoundingClientRect();
+    if (rect.top < 80 || rect.bottom > window.innerHeight - 20) {
+      target.scrollIntoView({ behavior: "instant", block: "center" });
+    }
+    target.focus({ preventScroll: true });
+  });
 });
 
 document.querySelector("#help-button").addEventListener("click", () => helpDialog.showModal());
