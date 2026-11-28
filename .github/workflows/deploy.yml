@@ -30,15 +30,7 @@ jobs:
       - name: Upload static site
         uses: actions/upload-pages-artifact@v3
         with:
-          path: |
-            index.html
-            404.html
-            robots.txt
-            sitemap.xml
-            styles.css
-            app.js
-            data
-            .nojekyll
+          path: .
 
       - name: Deploy
         id: deployment
