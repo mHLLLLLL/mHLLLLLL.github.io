@@ -2,6 +2,7 @@
 
 const STORAGE_KEY = "wordscape.progress.v1";
 const SIMILAR_STORAGE_KEY = "wordscape.similar.v1";
+const IELTS_STORAGE_KEY = "wordscape.ielts.v1";
 const PAGE_SIZE = 16;
 const LIBRARY_PAGE_SIZE = 50;
 
@@ -22,6 +23,9 @@ const state = {
   catalog: null,
   articles: [],
   testArticle: null,
+  ieltsLibrary: null,
+  ieltsDocuments: new Map(),
+  ieltsPromises: new Map(),
   similarDocuments: new Map(),
   similarPromises: new Map(),
   loadedDocuments: new Set(),
@@ -29,6 +33,7 @@ const state = {
   routeToken: 0,
   progress: loadProgress(),
   similarProgress: loadSimilarProgress(),
+  ieltsProgress: loadIeltsProgress(),
   occurrenceMap: new Map(),
   activeQuiz: null,
   refreshAfterQuiz: false,
@@ -173,6 +178,45 @@ function loadSimilarProgress() {
   }
 }
 
+function defaultIeltsProgress() {
+  return { version: 1, attempts: {}, mistakes: { ielts: {} }, pages: {}, filters: {}, currentGroup: "ielts-001" };
+}
+
+function normalizeIeltsAttempts(value) {
+  const normalized = normalizeAttempts(value);
+  return Object.fromEntries(Object.entries(normalized).filter(([id]) => id.startsWith("ie:ielts-")));
+}
+
+function normalizeIeltsMistakes(value) {
+  const normalized = normalizeMistakes(value);
+  return Object.fromEntries(Object.entries(normalized).filter(([id, mistake]) => id.startsWith("ie:ielts-") && mistake.articleId.startsWith("ielts-")));
+}
+
+function loadIeltsProgress() {
+  try {
+    const saved = JSON.parse(localStorage.getItem(IELTS_STORAGE_KEY) || "null");
+    if (!saved || saved.version !== 1) return defaultIeltsProgress();
+    const pages = {};
+    for (const [key, value] of Object.entries(asRecord(saved.pages))) {
+      if (key.startsWith("ielts-")) pages[key] = asInteger(value, 1, 1);
+    }
+    const filters = {};
+    for (const [key, value] of Object.entries(asRecord(saved.filters))) {
+      if (key.startsWith("ielts-") && ["all", "unanswered", "wrong"].includes(value)) filters[key] = value;
+    }
+    return {
+      version: 1,
+      attempts: normalizeIeltsAttempts(saved.attempts),
+      mistakes: { ielts: normalizeIeltsMistakes(saved.mistakes?.ielts) },
+      pages,
+      filters,
+      currentGroup: typeof saved.currentGroup === "string" && saved.currentGroup.startsWith("ielts-") ? saved.currentGroup : "ielts-001",
+    };
+  } catch {
+    return defaultIeltsProgress();
+  }
+}
+
 function saveProgress() {
   try {
     localStorage.setItem(STORAGE_KEY, JSON.stringify(state.progress));
@@ -186,6 +230,14 @@ function saveSimilarProgress() {
     localStorage.setItem(SIMILAR_STORAGE_KEY, JSON.stringify(state.similarProgress));
   } catch {
     showToast("浏览器存储空间不足，形近词进度未能保存");
+  }
+}
+
+function saveIeltsProgress() {
+  try {
+    localStorage.setItem(IELTS_STORAGE_KEY, JSON.stringify(state.ieltsProgress));
+  } catch {
+    showToast("浏览器存储空间不足，雅思进度未能保存");
   }
 }
 
@@ -204,21 +256,24 @@ function formatNumber(value) {
 
 function getAttempts(mode) {
   if (mode === "similar") return state.similarProgress.attempts;
+  if (mode === "ielts") return state.ieltsProgress.attempts;
   return mode === "test" ? state.progress.test : state.progress.study;
 }
 
 function getMistakes(mode) {
   if (mode === "similar") return state.similarProgress.mistakes.similar;
+  if (mode === "ielts") return state.ieltsProgress.mistakes.ielts;
   return state.progress.mistakes[mode];
 }
 
 function saveModeProgress(mode) {
   if (mode === "similar") saveSimilarProgress();
+  else if (mode === "ielts") saveIeltsProgress();
   else saveProgress();
 }
 
-function getWord(index) {
-  return state.library.words[index];
+function getWord(index, documentId = "") {
+  return documentId.startsWith("ielts-") ? state.ieltsLibrary.words[index] : state.library.words[index];
 }
 
 function getOccurrence(id) {
@@ -357,6 +412,39 @@ async function ensureSimilarDocument(id) {
   return request;
 }
 
+async function ensureIeltsLibrary() {
+  if (state.ieltsLibrary) return state.ieltsLibrary;
+  const library = await fetchJson("./data/ielts-words.json");
+  if (!library || !Array.isArray(library.words)) throw new Error("Invalid IELTS library");
+  state.ieltsLibrary = library;
+  return library;
+}
+
+async function ensureIeltsDocument(id) {
+  if (state.ieltsDocuments.has(id)) return state.ieltsDocuments.get(id);
+  if (state.ieltsPromises.has(id)) return state.ieltsPromises.get(id);
+  const group = state.catalog.ielts?.groups.find((item) => item.id === id);
+  if (!group) throw new Error(`Unknown IELTS group: ${id}`);
+  const request = ensureIeltsLibrary().then(() => fetchJson(`./data/documents/${encodeURIComponent(id)}.json`)).then((document) => {
+    if (!document || document.id !== id || !Array.isArray(document.paragraphs)) throw new Error(`Invalid document: ${id}`);
+    state.ieltsDocuments.set(id, document);
+    registerDocument(document);
+    return document;
+  }).finally(() => {
+    state.ieltsPromises.delete(id);
+  });
+  state.ieltsPromises.set(id, request);
+  return request;
+}
+
+async function ensureIeltsMistakeDocuments() {
+  const ids = new Set();
+  for (const mistake of Object.values(getMistakes("ielts"))) {
+    if (mistake.articleId && !state.ieltsDocuments.has(mistake.articleId)) ids.add(mistake.articleId);
+  }
+  await Promise.all([...ids].map((id) => ensureIeltsDocument(id)));
+}
+
 async function ensureMistakeDocuments() {
   const ids = new Set();
   for (const mode of ["study", "test"]) {
@@ -420,7 +508,7 @@ async function renderRoute() {
   const routePath = hash.replace(/^#\/?/, "").split("?")[0];
   const parts = routePath.split("/");
   const route = parts[0] || "";
-  window.scrollTo({ top: 0, behavior: "instant" });
+  restoreScroll(0);
 
   try {
     if (route === "similar") {
@@ -439,6 +527,26 @@ async function renderRoute() {
       }
       setDocumentTitle("形近词分组记忆");
       return renderSimilarPage();
+    }
+    if (route === "ielts") {
+      if (parts[1] === "mistakes" && parts.length === 2) {
+        setDocumentTitle("雅思错词本");
+        renderRouteLoading();
+        await ensureIeltsMistakeDocuments();
+        if (token !== state.routeToken) return;
+        return renderIeltsMistakesPage();
+      }
+      if (parts[1]) {
+        const group = state.catalog.ielts?.groups.find((item) => item.id === parts[1]);
+        if (!group || parts.length !== 2) return renderNotFound("没有找到这个雅思词汇组，请从雅思分组列表重新选择。");
+        renderRouteLoading();
+        const document = await ensureIeltsDocument(group.id);
+        if (token !== state.routeToken) return;
+        setDocumentTitle(group.title);
+        return renderIeltsReadingPage(document);
+      }
+      setDocumentTitle("雅思词汇分组记忆");
+      return renderIeltsPage();
     }
     if (route === "article" && parts[1]) {
       const id = parts[1];
@@ -562,6 +670,17 @@ function renderHomePage() {
       </a>
     </section>
 
+    <section class="section similar-entry ielts-entry">
+      <div class="section-heading">
+        <div><span class="eyebrow">IELTS VOCABULARY · SEPARATE LIBRARY</span><h2>雅思词汇，也放进文章里记</h2></div>
+        <a class="text-button" href="#/ielts">进入雅思模块 ${icon("arrow")}</a>
+      </div>
+      <a class="similar-entry-card" href="#/ielts">
+        <div><span class="frequency-pill">独立模块</span><h3>雅思词汇分组记忆</h3><p>按 PDF 顺序每 80 词一组，共 ${state.catalog.ielts?.groupCount || 0} 组、${formatNumber(state.catalog.ielts?.sourceWordCount || 0)} 个词条。独立词库、独立进度、独立错词，不与考研词汇混合。</p></div>
+        <span class="similar-entry-arrow" aria-hidden="true">${icon("arrow")}</span>
+      </a>
+    </section>
+
     <section class="section">
       <div class="section-heading">
         <div><span class="eyebrow">FREQUENCY FIRST</span><h2>从最常考的词开始</h2></div>
@@ -636,7 +755,7 @@ function renderMixedSentence(mixed, mode, documentId, visibleIds) {
   const notes = [];
   for (const occurrence of mixed.occurrences) {
     if (!visibleIds.has(occurrence.id)) continue;
-    const entry = getWord(occurrence.wordIndex);
+    const entry = getWord(occurrence.wordIndex, documentId);
     const sense = entry.senses[occurrence.senseIndex];
     const clauseStart = sentence.indexOf(occurrence.sentence.replace(/[.?!]$/, ""));
     const targetText = occurrence.targetText || entry.word;
@@ -757,14 +876,14 @@ function renderReadingPage(document, mode, navName) {
 function openQuiz(occurrenceId, documentId) {
   const occurrence = getOccurrence(occurrenceId);
   if (!occurrence) return;
-  const entry = getWord(occurrence.wordIndex);
-  const mode = documentId === "all-words" ? "test" : documentId.startsWith("conf-") ? "similar" : "study";
+  const entry = getWord(occurrence.wordIndex, documentId);
+  const mode = documentId === "all-words" ? "test" : documentId.startsWith("conf-") ? "similar" : documentId.startsWith("ielts-") ? "ielts" : "study";
   const attempt = getAttempts(mode)[occurrenceId];
   const sense = entry.senses[occurrence.senseIndex];
   state.activeQuiz = { occurrenceId, documentId, mode, answered: Boolean(attempt), scrollY: window.scrollY };
   state.refreshAfterQuiz = false;
 
-  document.querySelector("#quiz-context").textContent = mode === "test" ? "全词测试 · 独立记录" : mode === "similar" ? "形近词分组 · 独立记录" : "文章背诵";
+  document.querySelector("#quiz-context").textContent = mode === "test" ? "全词测试 · 独立记录" : mode === "similar" ? "形近词分组 · 独立记录" : mode === "ielts" ? "雅思词汇 · 独立记录" : "文章背诵";
   document.querySelector("#quiz-title").textContent = entry.word;
   document.querySelector("#quiz-sentence").textContent = occurrence.contextSentence || occurrence.sentence;
   document.querySelector("#quiz-hint").textContent = attempt ? "这道题已经作答，可继续阅读" : "选择后自动保存，可稍后继续";
@@ -802,20 +921,22 @@ function openQuiz(occurrenceId, documentId) {
 }
 
 function buildOptions(occurrence) {
-  const entry = getWord(occurrence.wordIndex);
-  const stableSimilar = occurrence.documentId.startsWith("conf-");
+  const entry = getWord(occurrence.wordIndex, occurrence.documentId);
+  const grouped = occurrence.documentId.startsWith("conf-") || occurrence.documentId.startsWith("ielts-");
+  const isSimilar = occurrence.documentId.startsWith("conf-");
+  const stableSimilar = grouped;
   const correct = { ...entry.senses[occurrence.senseIndex], wordIndex: occurrence.wordIndex, senseIndex: occurrence.senseIndex };
   const selected = new Set([`${occurrence.wordIndex}:${occurrence.senseIndex}`]);
   const candidates = [];
   for (let senseIndex = 0; senseIndex < entry.senses.length; senseIndex += 1) {
-    if (senseIndex === occurrence.senseIndex) continue;
+    if (senseIndex === occurrence.senseIndex || entry.senses[senseIndex].gloss === correct.gloss) continue;
     candidates.push({ ...entry.senses[senseIndex], wordIndex: occurrence.wordIndex, senseIndex });
   }
   const preferred = [];
   if (occurrence.documentId.startsWith("conf-")) {
     const previous = getAttempts("similar")[occurrence.id];
-    const previousSense = previous && getWord(previous.wordIndex)?.senses[previous.senseIndex];
-    if (previousSense && (previous.wordIndex !== occurrence.wordIndex || previous.senseIndex !== occurrence.senseIndex)) {
+    const previousSense = previous && getWord(previous.wordIndex, occurrence.documentId)?.senses[previous.senseIndex];
+    if (previousSense && previousSense.gloss !== correct.gloss && (previous.wordIndex !== occurrence.wordIndex || previous.senseIndex !== occurrence.senseIndex)) {
       const key = `${previous.wordIndex}:${previous.senseIndex}`;
       preferred.push({ ...previousSense, wordIndex: previous.wordIndex, senseIndex: previous.senseIndex });
       selected.add(key);
@@ -825,13 +946,13 @@ function buildOptions(occurrence) {
   const distractors = [...preferred, ...candidates.filter((item) => !selected.has(`${item.wordIndex}:${item.senseIndex}`)).slice(0, 3 - preferred.length)];
   distractors.forEach((item) => selected.add(`${item.wordIndex}:${item.senseIndex}`));
 
-  if (distractors.length < 3 && occurrence.documentId.startsWith("conf-")) {
-    const groupDocument = state.similarDocuments.get(occurrence.documentId);
+  if (distractors.length < 3 && grouped) {
+    const groupDocument = isSimilar ? state.similarDocuments.get(occurrence.documentId) : state.ieltsDocuments.get(occurrence.documentId);
     const wordIndices = [...new Set(documentOccurrences(groupDocument).map((item) => item.wordIndex))];
     for (const wordIndex of stableSimilar ? wordIndices : shuffle(wordIndices)) {
       if (distractors.length >= 3) break;
       if (wordIndex === occurrence.wordIndex) continue;
-      const item = getWord(wordIndex);
+      const item = getWord(wordIndex, occurrence.documentId);
       const senseIndices = item.senses.map((_, index) => index);
       for (const senseIndex of stableSimilar ? senseIndices : shuffle(senseIndices)) {
         if (distractors.length >= 3) break;
@@ -845,7 +966,7 @@ function buildOptions(occurrence) {
   }
 
   if (distractors.length < 3) {
-    const words = state.library.words;
+    const words = occurrence.documentId.startsWith("ielts-") ? state.ieltsLibrary.words : state.library.words;
     const start = stableSimilar ? 0 : Math.floor(Math.random() * words.length);
     for (let offset = 0; offset < words.length && distractors.length < 3; offset += 1) {
       const wordIndex = (start + offset) % words.length;
@@ -861,7 +982,7 @@ function buildOptions(occurrence) {
     }
   }
   const result = shuffle([correct, ...distractors]);
-  return occurrence.documentId.startsWith("conf-")
+  return grouped
     ? result.sort((left, right) => left.wordIndex - right.wordIndex || left.senseIndex - right.senseIndex)
     : result;
 }
@@ -879,7 +1000,7 @@ function answerQuiz(optionIndex) {
   if (!state.activeQuiz || state.activeQuiz.answered) return;
   const { occurrenceId, mode, documentId, options } = state.activeQuiz;
   const occurrence = getOccurrence(occurrenceId);
-  const entry = getWord(occurrence.wordIndex);
+  const entry = getWord(occurrence.wordIndex, documentId);
   const selected = options[optionIndex];
   const correct = selected.wordIndex === occurrence.wordIndex && selected.senseIndex === occurrence.senseIndex;
   const now = new Date().toISOString();
@@ -900,7 +1021,7 @@ function answerQuiz(optionIndex) {
       wordIndex: occurrence.wordIndex,
       senseIndex: occurrence.senseIndex,
       articleId: previous?.articleId || documentId,
-      sentence: previous?.sentence || (mode === "similar" ? occurrence.contextSentence || occurrence.sentence : occurrence.sentence),
+      sentence: previous?.sentence || (mode === "similar" || mode === "ielts" ? occurrence.contextSentence || occurrence.sentence : occurrence.sentence),
     };
   } else if (previous) {
     previous.latestCorrect = true;
@@ -929,8 +1050,8 @@ function mistakeGroups(mode) {
     group.senses.push({
       ...mistake,
       occurrenceId,
-      pos: getWord(mistake.wordIndex).senses[mistake.senseIndex].pos,
-      gloss: getWord(mistake.wordIndex).senses[mistake.senseIndex].gloss,
+      pos: getWord(mistake.wordIndex, mistake.articleId).senses[mistake.senseIndex].pos,
+      gloss: getWord(mistake.wordIndex, mistake.articleId).senses[mistake.senseIndex].gloss,
       sentence: mistake.sentence || occurrence?.sentence || "",
     });
     if (!mistake.latestCorrect) group.pending += 1;
@@ -1088,6 +1209,10 @@ function exportMistakes(mode) {
   showToast(`已导出 ${groups.length} 个错词`);
 }
 
+function restoreScroll(position) {
+  window.scrollTo({ top: position, behavior: "instant" });
+}
+
 function finishQuizClose() {
   const quiz = state.activeQuiz;
   if (!quiz) return;
@@ -1096,17 +1221,12 @@ function finishQuizClose() {
     state.refreshAfterQuiz = false;
     renderRoute();
   }
+  restoreScroll(quiz.scrollY);
   setTimeout(() => {
-    window.scrollTo({ top: quiz.scrollY, behavior: "instant" });
     const target = [...document.querySelectorAll('[data-action="quiz"]')]
       .find((button) => button.dataset.id === quiz.occurrenceId);
-    if (!target) return;
-    const rect = target.getBoundingClientRect();
-    if (rect.top < 80 || rect.bottom > window.innerHeight - 20) {
-      target.scrollIntoView({ behavior: "instant", block: "center" });
-    }
-    target.focus({ preventScroll: true });
-  });
+    target?.focus({ preventScroll: true });
+  }, 0);
 }
 
 function closeQuizDialog() {
@@ -1169,6 +1289,9 @@ app.addEventListener("click", async (event) => {
     if (documentId.startsWith("conf-")) {
       state.similarProgress.filters[documentId] = filter;
       setSimilarPage(documentId, filter, 1);
+    } else if (documentId.startsWith("ielts-")) {
+      state.ieltsProgress.filters[documentId] = filter;
+      setIeltsPage(documentId, filter, 1);
     } else {
       state.progress.filters[documentId] = filter;
       setPage(documentId, filter, 1);
@@ -1179,6 +1302,10 @@ app.addEventListener("click", async (event) => {
       const key = getSimilarPageKey(documentId, filter);
       const nextPage = (state.similarProgress.pages[key] || 1) + Number(direction);
       setSimilarPage(documentId, filter, Math.max(1, nextPage));
+    } else if (documentId.startsWith("ielts-")) {
+      const key = getIeltsPageKey(documentId, filter);
+      const nextPage = (state.ieltsProgress.pages[key] || 1) + Number(direction);
+      setIeltsPage(documentId, filter, Math.max(1, nextPage));
     } else {
       const key = getPageKey(documentId, filter);
       const nextPage = (state.progress.pages[key] || 1) + Number(direction);
@@ -1202,6 +1329,12 @@ app.addEventListener("click", async (event) => {
     await clearSimilarMistakes();
   } else if (action === "review-similar-mistakes") {
     reviewSimilarMistakes();
+  } else if (action === "export-ielts-mistakes") {
+    exportIeltsMistakes();
+  } else if (action === "clear-ielts-mistakes") {
+    await clearIeltsMistakes();
+  } else if (action === "review-ielts-mistakes") {
+    reviewIeltsMistakes();
   } else if (action === "library-page") {
     state.progress.libraryPage += Number(direction);
     saveProgress();
