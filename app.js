@@ -329,12 +329,26 @@ function visibleParagraphs(document, mode, filter) {
 }
 
 function findTargetPosition(sentence, word) {
-  const lowerSentence = sentence.toLocaleLowerCase();
-  const lowerWord = word.toLocaleLowerCase();
-  let position = lowerSentence.indexOf(lowerWord);
-  if (position >= 0) return position;
-  const normalizedSentence = lowerSentence.replaceAll("’", "'");
-  return normalizedSentence.indexOf(lowerWord.replaceAll("’", "'"));
+  const target = word.replaceAll("’", "'");
+  const forms = [target, target.toLowerCase(), target.charAt(0).toUpperCase() + target.slice(1).toLowerCase()];
+  if (target.toLowerCase().endsWith("y")) {
+    const stem = target.slice(0, -1);
+    forms.push(`${stem}ies`, `${stem}ied`, `${target}s`, `${target}ed`, `${target}ing`, `${stem}ying`);
+  } else if (target.toLowerCase().endsWith("e")) {
+    forms.push(`${target}s`, `${target}d`, `${target.slice(0, -1)}ing`, `${target}ing`);
+  } else {
+    forms.push(`${target}s`, `${target}es`, `${target}ed`, `${target}ing`);
+  }
+  if (target.toLowerCase() === "good") forms.push("best", "better");
+  if (target.toLowerCase() === "bad") forms.push("worse", "worst");
+  if (target.toLowerCase() === "mean") forms.push("meant");
+  if (target.toLowerCase() === "stick") forms.push("stuck");
+  for (const form of [...new Set(forms)]) {
+    const escaped = form.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const match = new RegExp(`(^|[^A-Za-z])(${escaped})(?![A-Za-z])`, "i").exec(sentence);
+    if (match) return match.index + match[1].length;
+  }
+  return -1;
 }
 
 function renderMixedSentence(mixed, mode, documentId, visibleIds) {
@@ -346,9 +360,12 @@ function renderMixedSentence(mixed, mode, documentId, visibleIds) {
     const entry = getWord(occurrence.wordIndex);
     const sense = entry.senses[occurrence.senseIndex];
     const clauseStart = sentence.indexOf(occurrence.sentence.replace(/[.?!]$/, ""));
-    const localPosition = findTargetPosition(occurrence.sentence, entry.word);
+    const targetText = occurrence.targetText || entry.word;
+    const localPosition = Number.isInteger(occurrence.targetStart) && occurrence.targetStart >= 0
+      ? occurrence.targetStart
+      : findTargetPosition(occurrence.sentence, entry.word);
     if (clauseStart >= 0 && localPosition >= 0) {
-      targets.push({ occurrence, word: entry.word, start: clauseStart + localPosition });
+      targets.push({ occurrence, word: entry.word, text: targetText, start: clauseStart + localPosition });
     }
     const attempt = getAttempts(mode)[occurrence.id];
     if (attempt) {
@@ -364,8 +381,8 @@ function renderMixedSentence(mixed, mode, documentId, visibleIds) {
     const attempt = getAttempts(mode)[occurrence.id];
     const targetClass = attempt ? (attempt.correct ? "correct" : "wrong") : "";
     html += escapeHtml(sentence.slice(cursor, target.start));
-    html += `<button class="word-target ${targetClass}" data-action="quiz" data-id="${occurrence.id}" data-document="${documentId}" aria-label="选择 ${escapeHtml(target.word)} 在句中的意思">${escapeHtml(sentence.slice(target.start, target.start + target.word.length))}</button>`;
-    cursor = target.start + target.word.length;
+    html += `<button class="word-target ${targetClass}" data-action="quiz" data-id="${occurrence.id}" data-document="${documentId}" aria-label="选择 ${escapeHtml(target.word)} 在句中的意思">${escapeHtml(sentence.slice(target.start, target.start + target.text.length))}</button>`;
+    cursor = target.start + target.text.length;
   }
   html += escapeHtml(sentence.slice(cursor));
   return `<span class="sentence">${html}${notes.join("")}</span>`;
@@ -474,6 +491,7 @@ function openQuiz(occurrenceId, documentId) {
   document.querySelector("#quiz-hint").textContent = attempt ? "这道题已经作答，可继续阅读" : "选择后自动保存，可稍后继续";
   document.querySelector("#quiz-continue").textContent = attempt ? "继续阅读" : "选择词义";
   document.querySelector("#quiz-continue").disabled = !attempt;
+  document.querySelector("#quiz-retry").hidden = !(attempt && !attempt.correct);
 
   const options = buildOptions(occurrence);
   document.querySelector("#quiz-options").innerHTML = options.map((option, index) => {
@@ -567,7 +585,7 @@ function answerQuiz(optionIndex) {
       latestCorrect: false,
       wordIndex: occurrence.wordIndex,
       senseIndex: occurrence.senseIndex,
-      articleId: occurrence.documentId,
+      articleId: documentId,
     };
   } else if (previous) {
     previous.latestCorrect = true;
@@ -866,6 +884,16 @@ app.addEventListener("click", (event) => {
 document.querySelector("#quiz-options").addEventListener("click", (event) => {
   const option = event.target.closest("[data-option]");
   if (option) answerQuiz(Number(option.dataset.option));
+});
+
+document.querySelector("#quiz-retry").addEventListener("click", () => {
+  const quiz = state.activeQuiz;
+  if (!quiz) return;
+  delete getAttempts(quiz.mode)[quiz.occurrenceId];
+  const mistake = getMistakes(quiz.mode)[quiz.occurrenceId];
+  if (mistake) mistake.latestCorrect = false;
+  saveProgress();
+  openQuiz(quiz.occurrenceId, quiz.documentId);
 });
 
 quizDialog.addEventListener("close", () => {
