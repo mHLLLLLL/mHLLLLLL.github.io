@@ -18,8 +18,12 @@ const icons = {
 
 const state = {
   library: null,
+  catalog: null,
   articles: [],
   testArticle: null,
+  loadedDocuments: new Set(),
+  documentPromises: new Map(),
+  routeToken: 0,
   progress: loadProgress(),
   occurrenceMap: new Map(),
   activeQuiz: null,
@@ -49,22 +53,77 @@ function defaultProgress() {
   };
 }
 
+function asRecord(value) {
+  return value && typeof value === "object" && !Array.isArray(value) ? value : {};
+}
+
+function asInteger(value, fallback, minimum = 0) {
+  return Number.isInteger(value) && value >= minimum ? value : fallback;
+}
+
+function normalizeAttempts(value) {
+  const result = {};
+  for (const [id, attempt] of Object.entries(asRecord(value))) {
+    if (!attempt || typeof attempt !== "object" || typeof attempt.correct !== "boolean") continue;
+    result[id] = {
+      correct: attempt.correct,
+      wordIndex: asInteger(attempt.wordIndex, 0),
+      senseIndex: asInteger(attempt.senseIndex, 0),
+      answeredAt: typeof attempt.answeredAt === "string" ? attempt.answeredAt : "",
+    };
+  }
+  return result;
+}
+
+function normalizeMistakes(value) {
+  const result = {};
+  for (const [id, mistake] of Object.entries(asRecord(value))) {
+    if (!mistake || typeof mistake !== "object") continue;
+    const wordIndex = asInteger(mistake.wordIndex, -1);
+    const senseIndex = asInteger(mistake.senseIndex, -1);
+    if (wordIndex < 0 || senseIndex < 0 || typeof mistake.articleId !== "string") continue;
+    result[id] = {
+      count: asInteger(mistake.count, 1, 1),
+      firstAt: typeof mistake.firstAt === "string" ? mistake.firstAt : "",
+      lastAt: typeof mistake.lastAt === "string" ? mistake.lastAt : "",
+      latestCorrect: mistake.latestCorrect === true,
+      wordIndex,
+      senseIndex,
+      articleId: mistake.articleId,
+      sentence: typeof mistake.sentence === "string" ? mistake.sentence : "",
+    };
+  }
+  return result;
+}
+
 function loadProgress() {
   try {
     const saved = JSON.parse(localStorage.getItem(STORAGE_KEY) || "null");
     if (!saved || saved.version !== 1) return defaultProgress();
     const base = defaultProgress();
+    const pages = {};
+    for (const [key, value] of Object.entries(asRecord(saved.pages))) {
+      pages[key] = asInteger(value, 1, 1);
+    }
+    const filters = {};
+    for (const [key, value] of Object.entries(asRecord(saved.filters))) {
+      if (["all", "unanswered", "wrong"].includes(value)) filters[key] = value;
+    }
     return {
-      ...base,
-      ...saved,
-      study: saved.study || {},
-      test: saved.test || {},
+      version: 1,
+      study: normalizeAttempts(saved.study),
+      test: normalizeAttempts(saved.test),
       mistakes: {
-        study: saved.mistakes?.study || {},
-        test: saved.mistakes?.test || {},
+        study: normalizeMistakes(saved.mistakes?.study),
+        test: normalizeMistakes(saved.mistakes?.test),
       },
-      pages: saved.pages || {},
-      filters: saved.filters || {},
+      currentArticle: typeof saved.currentArticle === "string" && saved.currentArticle ? saved.currentArticle : base.currentArticle,
+      pages,
+      filters,
+      mistakeTab: saved.mistakeTab === "test" ? "test" : "study",
+      libraryPage: asInteger(saved.libraryPage, 1, 1),
+      libraryQuery: typeof saved.libraryQuery === "string" ? saved.libraryQuery : "",
+      librarySort: saved.librarySort === "alphabetical" ? "alphabetical" : "frequency",
     };
   } catch {
     return defaultProgress();
@@ -113,11 +172,17 @@ function getDocument(id) {
 }
 
 function documentParagraphs(document) {
-  return document.paragraphs;
+  return Array.isArray(document.paragraphs) ? document.paragraphs : [];
 }
 
 function documentOccurrences(document) {
   return documentParagraphs(document).flatMap((paragraph) => paragraph.sentences);
+}
+
+function articleOccurrenceIds(article) {
+  return Array.isArray(article.occurrenceIds)
+    ? article.occurrenceIds
+    : documentOccurrences(article).map((item) => item.id);
 }
 
 function getPageKey(documentId, filter) {
@@ -139,7 +204,10 @@ function showToast(message) {
 
 function setActiveNav(name) {
   document.querySelectorAll("[data-nav]").forEach((link) => {
-    link.classList.toggle("active", link.dataset.nav === name);
+    const active = link.dataset.nav === name;
+    link.classList.toggle("active", active);
+    if (active) link.setAttribute("aria-current", "page");
+    else link.removeAttribute("aria-current");
   });
 }
 
@@ -158,56 +226,148 @@ function renderLoadingError(error) {
     </section>`;
 }
 
-async function loadData() {
-  try {
-    const [library, articles, testArticle] = await Promise.all([
-      fetch("./data/words.json").then((response) => {
-        if (!response.ok) throw new Error("words.json");
-        return response.json();
-      }),
-      fetch("./data/articles.json").then((response) => {
-        if (!response.ok) throw new Error("articles.json");
-        return response.json();
-      }),
-      fetch("./data/test-article.json").then((response) => {
-        if (!response.ok) throw new Error("test-article.json");
-        return response.json();
-      }),
-    ]);
-    state.library = library;
-    state.articles = articles;
-    state.testArticle = testArticle;
-    for (const document of articles) {
-      for (const paragraph of document.paragraphs) {
-        for (const occurrence of paragraph.sentences) {
-          state.occurrenceMap.set(occurrence.id, {
-            ...occurrence,
-            documentId: document.id,
-            articleId: paragraph.articleId || document.id,
-          });
-        }
+async function fetchJson(path) {
+  const response = await fetch(path);
+  if (!response.ok) throw new Error(path);
+  return response.json();
+}
+
+function registerDocument(document) {
+  for (const paragraph of document.paragraphs) {
+    for (const occurrence of paragraph.sentences) {
+      state.occurrenceMap.set(occurrence.id, {
+        ...occurrence,
+        documentId: document.id,
+        articleId: paragraph.articleId || document.id,
+      });
+    }
+  }
+}
+
+async function ensureDocument(id) {
+  if (state.loadedDocuments.has(id)) return getDocument(id);
+  if (state.documentPromises.has(id)) return state.documentPromises.get(id);
+  const request = fetchJson(`./data/documents/${encodeURIComponent(id)}.json`).then((document) => {
+    if (!document || document.id !== id || !Array.isArray(document.paragraphs)) throw new Error(`Invalid document: ${id}`);
+    if (id === "all-words") {
+      state.testArticle = document;
+    } else {
+      const index = state.articles.findIndex((article) => article.id === id);
+      if (index < 0) throw new Error(`Unknown document: ${id}`);
+      state.articles[index] = document;
+    }
+    registerDocument(document);
+    state.loadedDocuments.add(id);
+    return document;
+  }).finally(() => {
+    state.documentPromises.delete(id);
+  });
+  state.documentPromises.set(id, request);
+  return request;
+}
+
+async function ensureMistakeDocuments() {
+  const ids = new Set();
+  for (const mode of ["study", "test"]) {
+    for (const mistake of Object.values(getMistakes(mode))) {
+      if (mistake.articleId && mistake.articleId !== "all-words" && !state.loadedDocuments.has(mistake.articleId)) {
+        ids.add(mistake.articleId);
       }
     }
-    renderRoute();
+  }
+  await Promise.all([...ids].map((id) => ensureDocument(id)));
+}
+
+function setDocumentTitle(title) {
+  document.title = `${title} · 词间`;
+}
+
+function renderNotFound(message = "这个页面不存在，链接可能已经失效。") {
+  setActiveNav("");
+  setDocumentTitle("页面不存在");
+  app.innerHTML = `
+    <section class="empty-state">
+      <div class="empty-symbol">404</div>
+      <h1>页面不存在</h1>
+      <p>${escapeHtml(message)}</p>
+      <div class="hero-actions" style="justify-content:center">
+        <a class="primary-button" href="#/">返回首页</a>
+        <a class="secondary-button" href="#/library">浏览词库</a>
+      </div>
+    </section>`;
+}
+
+function renderRouteLoading() {
+  app.innerHTML = `
+    <section class="loading-screen" aria-live="polite">
+      <div class="loading-mark">词</div>
+      <p>正在展开这篇文章…</p>
+      <div class="loading-line"><span></span></div>
+    </section>`;
+}
+
+async function loadData() {
+  try {
+    const [library, catalog] = await Promise.all([
+      fetchJson("./data/words.json"),
+      fetchJson("./data/catalog.json"),
+    ]);
+    state.library = library;
+    state.catalog = catalog;
+    state.articles = catalog.articles;
+    state.testArticle = catalog.testArticle;
+    await renderRoute();
   } catch (error) {
     renderLoadingError(error);
   }
 }
 
-function renderRoute() {
+async function renderRoute() {
+  if (!state.catalog) return;
+  const token = ++state.routeToken;
   const hash = location.hash || "#/";
-  const parts = hash.replace(/^#\/?/, "").split("/");
+  const routePath = hash.replace(/^#\/?/, "").split("?")[0];
+  const parts = routePath.split("/");
   const route = parts[0] || "";
   window.scrollTo({ top: 0, behavior: "instant" });
 
-  if (route === "article" && parts[1]) {
-    const article = state.articles.find((item) => item.id === parts[1]);
-    if (article) return renderReadingPage(article, "study", "home");
+  try {
+    if (route === "article" && parts[1]) {
+      const id = parts[1];
+      if (!state.articles.some((item) => item.id === id)) return renderNotFound("没有找到这篇文章，请从首页重新选择。");
+      renderRouteLoading();
+      const article = await ensureDocument(id);
+      if (token !== state.routeToken) return;
+      setDocumentTitle(article.title);
+      return renderReadingPage(article, "study", "home");
+    }
+    if (route === "test") {
+      renderRouteLoading();
+      const article = await ensureDocument("all-words");
+      if (token !== state.routeToken) return;
+      setDocumentTitle(article.title);
+      return renderReadingPage(article, "test", "test");
+    }
+    if (route === "mistakes") {
+      renderRouteLoading();
+      await ensureMistakeDocuments();
+      if (token !== state.routeToken) return;
+      setDocumentTitle("错词本");
+      return renderMistakesPage();
+    }
+    if (route === "library") {
+      setDocumentTitle("词库");
+      return renderLibraryPage();
+    }
+    if (!route) {
+      setDocumentTitle("在文章里背单词");
+      return renderHomePage();
+    }
+    return renderNotFound();
+  } catch (error) {
+    if (token !== state.routeToken) return;
+    renderLoadingError(error);
   }
-  if (route === "test") return renderReadingPage(state.testArticle, "test", "test");
-  if (route === "mistakes") return renderMistakesPage();
-  if (route === "library") return renderLibraryPage();
-  return renderHomePage();
 }
 
 function masteredWordCount() {
@@ -220,10 +380,10 @@ function masteredWordCount() {
 }
 
 function articleStats(article) {
-  const occurrences = documentOccurrences(article);
-  const attempted = occurrences.filter((item) => state.progress.study[item.id]).length;
-  const correct = occurrences.filter((item) => state.progress.study[item.id]?.correct).length;
-  return { total: occurrences.length, attempted, correct, percent: occurrences.length ? Math.round((attempted / occurrences.length) * 100) : 0 };
+  const ids = articleOccurrenceIds(article);
+  const attempted = ids.filter((id) => state.progress.study[id]).length;
+  const correct = ids.filter((id) => state.progress.study[id]?.correct).length;
+  return { total: ids.length, attempted, correct, percent: ids.length ? Math.round((attempted / ids.length) * 100) : 0 };
 }
 
 function articleCard(article, number) {
@@ -427,7 +587,7 @@ function renderReadingPage(document, mode, navName) {
         : "";
       return `${divider}
         <div class="passage-paragraph">
-          <span class="paragraph-number">${String((page - 1) * pageSize + index + 1).padStart(4, "0")}</span>
+          <span class="paragraph-number" aria-hidden="true">${String((page - 1) * pageSize + index + 1).padStart(4, "0")}</span>
           <div class="paragraph-text">${paragraph.mixedSentences.map((mixed) => renderMixedSentence(mixed, mode, document.id, visibleIds)).filter(Boolean).join(" ")}</div>
         </div>`;
     }).join("")}</div>`;
@@ -453,7 +613,7 @@ function renderReadingPage(document, mode, navName) {
 
     <div class="reading-toolbar">
       <div class="segmented" aria-label="筛选词义">
-        ${[["all", "全部"], ["unanswered", "未作答"], ["wrong", "错题"]].map(([value, label]) => `<button class="${filter === value ? "active" : ""}" data-action="filter" data-filter="${value}" data-document="${document.id}">${label}</button>`).join("")}
+        ${[["all", "全部"], ["unanswered", "未作答"], ["wrong", "错题"]].map(([value, label]) => `<button class="${filter === value ? "active" : ""}" aria-pressed="${filter === value}" data-action="filter" data-filter="${value}" data-document="${document.id}">${label}</button>`).join("")}
       </div>
       <div class="reading-progress"><span>${attemptedCount} / ${allOccurrences.length} 词义</span><div class="progress-track"><span style="width:${percent}%"></span></div><span>${percent}%</span></div>
     </div>
@@ -535,19 +695,21 @@ function buildOptions(occurrence) {
   const distractors = candidates.slice(0, 3);
   distractors.forEach((item) => selected.add(`${item.wordIndex}:${item.senseIndex}`));
 
-  const fallback = state.library.words
-    .map((word, wordIndex) => ({ word, wordIndex }))
-    .filter(({ wordIndex }) => wordIndex !== occurrence.wordIndex)
-    .sort(() => Math.random() - 0.5);
-  for (const item of fallback) {
-    if (distractors.length >= 3) break;
-    const senseIndex = Math.floor(Math.random() * item.word.senses.length);
-    const key = `${item.wordIndex}:${senseIndex}`;
-    if (selected.has(key)) continue;
-    const sense = item.word.senses[senseIndex];
-    if (sense.gloss === correct.gloss) continue;
-    distractors.push({ ...sense, wordIndex: item.wordIndex, senseIndex });
-    selected.add(key);
+  if (distractors.length < 3) {
+    const words = state.library.words;
+    const start = Math.floor(Math.random() * words.length);
+    for (let offset = 0; offset < words.length && distractors.length < 3; offset += 1) {
+      const wordIndex = (start + offset) % words.length;
+      if (wordIndex === occurrence.wordIndex) continue;
+      const item = words[wordIndex];
+      const senseIndex = Math.floor(Math.random() * item.senses.length);
+      const key = `${wordIndex}:${senseIndex}`;
+      if (selected.has(key)) continue;
+      const sense = item.senses[senseIndex];
+      if (sense.gloss === correct.gloss) continue;
+      distractors.push({ ...sense, wordIndex, senseIndex });
+      selected.add(key);
+    }
   }
   return shuffle([correct, ...distractors]);
 }
@@ -585,7 +747,8 @@ function answerQuiz(optionIndex) {
       latestCorrect: false,
       wordIndex: occurrence.wordIndex,
       senseIndex: occurrence.senseIndex,
-      articleId: documentId,
+      articleId: previous?.articleId || documentId,
+      sentence: previous?.sentence || occurrence.sentence,
     };
   } else if (previous) {
     previous.latestCorrect = true;
@@ -616,7 +779,7 @@ function mistakeGroups(mode) {
       occurrenceId,
       pos: getWord(mistake.wordIndex).senses[mistake.senseIndex].pos,
       gloss: getWord(mistake.wordIndex).senses[mistake.senseIndex].gloss,
-      sentence: occurrence?.sentence || "",
+      sentence: mistake.sentence || occurrence?.sentence || "",
     });
     if (!mistake.latestCorrect) group.pending += 1;
     group.totalErrors += mistake.count;
@@ -641,8 +804,8 @@ function renderMistakesPage() {
     </header>
     <div class="list-toolbar">
       <div class="segmented">
-        <button class="${mode === "study" ? "active" : ""}" data-action="mistake-tab" data-mode="study">文章背诵错词</button>
-        <button class="${mode === "test" ? "active" : ""}" data-action="mistake-tab" data-mode="test">全词测试错词</button>
+        <button class="${mode === "study" ? "active" : ""}" aria-pressed="${mode === "study"}" data-action="mistake-tab" data-mode="study">文章背诵错词</button>
+        <button class="${mode === "test" ? "active" : ""}" aria-pressed="${mode === "test"}" data-action="mistake-tab" data-mode="test">全词测试错词</button>
       </div>
       <div class="toolbar-right">
         <button class="secondary-button" data-action="export-mistakes" data-mode="${mode}">${icon("download")} 导出 TXT</button>
@@ -713,7 +876,7 @@ function renderLibraryPage() {
     </header>
     <div class="list-toolbar">
       <div class="toolbar-left">
-        <label class="search-field">${icon("search")}<input id="library-search" type="search" placeholder="搜索单词或中文释义" value="${escapeHtml(state.progress.libraryQuery)}" autocomplete="off" /></label>
+        <label class="search-field">${icon("search")}<input id="library-search" type="search" aria-label="搜索单词或中文释义" placeholder="搜索单词或中文释义" value="${escapeHtml(state.progress.libraryQuery)}" autocomplete="off" /></label>
         <select id="library-sort" class="sort-select" aria-label="排序方式">
           <option value="frequency" ${state.progress.librarySort === "frequency" ? "selected" : ""}>按词频排序</option>
           <option value="alphabetical" ${state.progress.librarySort === "alphabetical" ? "selected" : ""}>按字母排序</option>
@@ -802,15 +965,16 @@ function reviewMistakes(mode) {
   const groups = mistakeGroups(mode);
   const pendingGroup = groups.find((group) => group.pending) || groups[0];
   if (!pendingGroup) return;
-  const occurrence = getOccurrence(pendingGroup.senses[0].occurrenceId);
+  const pendingSense = pendingGroup.senses.find((sense) => !sense.latestCorrect) || pendingGroup.senses[0];
   if (mode === "test") {
     state.progress.filters["all-words"] = "wrong";
     setPage("all-words", "wrong", 1);
     location.hash = "#/test";
   } else {
-    state.progress.filters[occurrence.documentId] = "wrong";
-    setPage(occurrence.documentId, "wrong", 1);
-    location.hash = `#/article/${occurrence.documentId}`;
+    const articleId = pendingSense.articleId || pendingGroup.firstArticle || "article-1";
+    state.progress.filters[articleId] = "wrong";
+    setPage(articleId, "wrong", 1);
+    location.hash = `#/article/${articleId}`;
   }
 }
 
@@ -894,6 +1058,7 @@ document.querySelector("#quiz-retry").addEventListener("click", () => {
   if (mistake) mistake.latestCorrect = false;
   saveProgress();
   openQuiz(quiz.occurrenceId, quiz.documentId);
+  state.refreshAfterQuiz = true;
 });
 
 quizDialog.addEventListener("close", () => {
@@ -915,6 +1080,11 @@ quizDialog.addEventListener("close", () => {
     }
     target.focus({ preventScroll: true });
   });
+});
+
+document.querySelector(".skip-link").addEventListener("click", (event) => {
+  event.preventDefault();
+  document.querySelector("#app").focus();
 });
 
 document.querySelector("#help-button").addEventListener("click", () => helpDialog.showModal());
