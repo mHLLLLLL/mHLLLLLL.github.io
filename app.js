@@ -1,6 +1,7 @@
 "use strict";
 
 const STORAGE_KEY = "wordscape.progress.v1";
+const SIMILAR_STORAGE_KEY = "wordscape.similar.v1";
 const PAGE_SIZE = 16;
 const LIBRARY_PAGE_SIZE = 50;
 
@@ -21,10 +22,13 @@ const state = {
   catalog: null,
   articles: [],
   testArticle: null,
+  similarDocuments: new Map(),
+  similarPromises: new Map(),
   loadedDocuments: new Set(),
   documentPromises: new Map(),
   routeToken: 0,
   progress: loadProgress(),
+  similarProgress: loadSimilarProgress(),
   occurrenceMap: new Map(),
   activeQuiz: null,
   refreshAfterQuiz: false,
@@ -130,11 +134,58 @@ function loadProgress() {
   }
 }
 
+function defaultSimilarProgress() {
+  return { version: 1, attempts: {}, mistakes: { similar: {} }, pages: {}, filters: {}, currentGroup: "conf-con-family" };
+}
+
+function normalizeSimilarAttempts(value) {
+  const normalized = normalizeAttempts(value);
+  return Object.fromEntries(Object.entries(normalized).filter(([id]) => id.startsWith("cf:conf-")));
+}
+
+function normalizeSimilarMistakes(value) {
+  const normalized = normalizeMistakes(value);
+  return Object.fromEntries(Object.entries(normalized).filter(([id, mistake]) => id.startsWith("cf:conf-") && mistake.articleId.startsWith("conf-")));
+}
+
+function loadSimilarProgress() {
+  try {
+    const saved = JSON.parse(localStorage.getItem(SIMILAR_STORAGE_KEY) || "null");
+    if (!saved || saved.version !== 1) return defaultSimilarProgress();
+    const pages = {};
+    for (const [key, value] of Object.entries(asRecord(saved.pages))) {
+      if (key.startsWith("conf-")) pages[key] = asInteger(value, 1, 1);
+    }
+    const filters = {};
+    for (const [key, value] of Object.entries(asRecord(saved.filters))) {
+      if (key.startsWith("conf-") && ["all", "unanswered", "wrong"].includes(value)) filters[key] = value;
+    }
+    return {
+      version: 1,
+      attempts: normalizeSimilarAttempts(saved.attempts),
+      mistakes: { similar: normalizeSimilarMistakes(saved.mistakes?.similar) },
+      pages,
+      filters,
+      currentGroup: typeof saved.currentGroup === "string" && saved.currentGroup.startsWith("conf-") ? saved.currentGroup : "conf-con-family",
+    };
+  } catch {
+    return defaultSimilarProgress();
+  }
+}
+
 function saveProgress() {
   try {
     localStorage.setItem(STORAGE_KEY, JSON.stringify(state.progress));
   } catch {
     showToast("浏览器存储空间不足，进度未能保存");
+  }
+}
+
+function saveSimilarProgress() {
+  try {
+    localStorage.setItem(SIMILAR_STORAGE_KEY, JSON.stringify(state.similarProgress));
+  } catch {
+    showToast("浏览器存储空间不足，形近词进度未能保存");
   }
 }
 
@@ -152,11 +203,18 @@ function formatNumber(value) {
 }
 
 function getAttempts(mode) {
+  if (mode === "similar") return state.similarProgress.attempts;
   return mode === "test" ? state.progress.test : state.progress.study;
 }
 
 function getMistakes(mode) {
+  if (mode === "similar") return state.similarProgress.mistakes.similar;
   return state.progress.mistakes[mode];
+}
+
+function saveModeProgress(mode) {
+  if (mode === "similar") saveSimilarProgress();
+  else saveProgress();
 }
 
 function getWord(index) {
@@ -176,7 +234,11 @@ function documentParagraphs(document) {
 }
 
 function documentOccurrences(document) {
-  return documentParagraphs(document).flatMap((paragraph) => paragraph.sentences);
+  const unique = new Map();
+  for (const occurrence of documentParagraphs(document).flatMap((paragraph) => paragraph.sentences)) {
+    if (!unique.has(occurrence.id)) unique.set(occurrence.id, occurrence);
+  }
+  return [...unique.values()];
 }
 
 function articleOccurrenceIds(article) {
@@ -234,12 +296,24 @@ async function fetchJson(path) {
 
 function registerDocument(document) {
   for (const paragraph of document.paragraphs) {
+    for (const mixed of paragraph.mixedSentences || []) {
+      for (const occurrence of mixed.occurrences) {
+        state.occurrenceMap.set(occurrence.id, {
+          ...occurrence,
+          documentId: document.id,
+          articleId: paragraph.articleId || document.id,
+          contextSentence: mixed.sentence,
+        });
+      }
+    }
     for (const occurrence of paragraph.sentences) {
-      state.occurrenceMap.set(occurrence.id, {
-        ...occurrence,
-        documentId: document.id,
-        articleId: paragraph.articleId || document.id,
-      });
+      if (!state.occurrenceMap.has(occurrence.id)) {
+        state.occurrenceMap.set(occurrence.id, {
+          ...occurrence,
+          documentId: document.id,
+          articleId: paragraph.articleId || document.id,
+        });
+      }
     }
   }
 }
@@ -263,6 +337,23 @@ async function ensureDocument(id) {
     state.documentPromises.delete(id);
   });
   state.documentPromises.set(id, request);
+  return request;
+}
+
+async function ensureSimilarDocument(id) {
+  if (state.similarDocuments.has(id)) return state.similarDocuments.get(id);
+  if (state.similarPromises.has(id)) return state.similarPromises.get(id);
+  const group = state.catalog.confusables?.groups.find((item) => item.id === id);
+  if (!group) throw new Error(`Unknown confusable group: ${id}`);
+  const request = fetchJson(`./data/documents/${encodeURIComponent(id)}.json`).then((document) => {
+    if (!document || document.id !== id || !Array.isArray(document.paragraphs)) throw new Error(`Invalid document: ${id}`);
+    state.similarDocuments.set(id, document);
+    registerDocument(document);
+    return document;
+  }).finally(() => {
+    state.similarPromises.delete(id);
+  });
+  state.similarPromises.set(id, request);
   return request;
 }
 
@@ -332,6 +423,23 @@ async function renderRoute() {
   window.scrollTo({ top: 0, behavior: "instant" });
 
   try {
+    if (route === "similar") {
+      if (parts[1] === "mistakes" && parts.length === 2) {
+        setDocumentTitle("形近词错词本");
+        return renderSimilarMistakesPage();
+      }
+      if (parts[1]) {
+        const group = state.catalog.confusables?.groups.find((item) => item.id === parts[1]);
+        if (!group || parts.length !== 2) return renderNotFound("没有找到这个形近词分组，请从分组列表重新选择。");
+        renderRouteLoading();
+        const document = await ensureSimilarDocument(group.id);
+        if (token !== state.routeToken) return;
+        setDocumentTitle(group.title);
+        return renderSimilarReadingPage(document);
+      }
+      setDocumentTitle("形近词分组记忆");
+      return renderSimilarPage();
+    }
     if (route === "article" && parts[1]) {
       const id = parts[1];
       if (!state.articles.some((item) => item.id === id)) return renderNotFound("没有找到这篇文章，请从首页重新选择。");
@@ -441,6 +549,17 @@ function renderHomePage() {
       <div class="stat"><strong>${formatNumber(totalSenses)}</strong><span>已考词义</span></div>
       <div class="stat"><strong>${state.articles.length}</strong><span>主题长文</span></div>
       <div class="stat"><strong>${formatNumber(attempted)}</strong><span>已作答词义</span></div>
+    </section>
+
+    <section class="section similar-entry">
+      <div class="section-heading">
+        <div><span class="eyebrow">LOOK-ALIKE WORD FAMILIES</span><h2>把长得像的词放在一起记</h2></div>
+        <a class="text-button" href="#/similar">查看全部分组 ${icon("arrow")}</a>
+      </div>
+      <a class="similar-entry-card" href="#/similar">
+        <div><span class="frequency-pill">新增模块</span><h3>形近词分组记忆</h3><p>按词根、前缀和拼写变体分组对比。${state.catalog.confusables?.groupCount || 0} 组文章、${formatNumber(state.catalog.confusables?.senseCount || 0)} 个 PDF 已考词义，学习进度与错词独立保存。</p></div>
+        <span class="similar-entry-arrow" aria-hidden="true">${icon("arrow")}</span>
+      </a>
     </section>
 
     <section class="section">
@@ -639,15 +758,15 @@ function openQuiz(occurrenceId, documentId) {
   const occurrence = getOccurrence(occurrenceId);
   if (!occurrence) return;
   const entry = getWord(occurrence.wordIndex);
-  const mode = documentId === "all-words" ? "test" : "study";
+  const mode = documentId === "all-words" ? "test" : documentId.startsWith("conf-") ? "similar" : "study";
   const attempt = getAttempts(mode)[occurrenceId];
   const sense = entry.senses[occurrence.senseIndex];
   state.activeQuiz = { occurrenceId, documentId, mode, answered: Boolean(attempt), scrollY: window.scrollY };
   state.refreshAfterQuiz = false;
 
-  document.querySelector("#quiz-context").textContent = mode === "test" ? "全词测试 · 独立记录" : "文章背诵";
+  document.querySelector("#quiz-context").textContent = mode === "test" ? "全词测试 · 独立记录" : mode === "similar" ? "形近词分组 · 独立记录" : "文章背诵";
   document.querySelector("#quiz-title").textContent = entry.word;
-  document.querySelector("#quiz-sentence").textContent = occurrence.sentence;
+  document.querySelector("#quiz-sentence").textContent = occurrence.contextSentence || occurrence.sentence;
   document.querySelector("#quiz-hint").textContent = attempt ? "这道题已经作答，可继续阅读" : "选择后自动保存，可稍后继续";
   document.querySelector("#quiz-continue").textContent = attempt ? "继续阅读" : "选择词义";
   document.querySelector("#quiz-continue").disabled = !attempt;
@@ -684,6 +803,7 @@ function openQuiz(occurrenceId, documentId) {
 
 function buildOptions(occurrence) {
   const entry = getWord(occurrence.wordIndex);
+  const stableSimilar = occurrence.documentId.startsWith("conf-");
   const correct = { ...entry.senses[occurrence.senseIndex], wordIndex: occurrence.wordIndex, senseIndex: occurrence.senseIndex };
   const selected = new Set([`${occurrence.wordIndex}:${occurrence.senseIndex}`]);
   const candidates = [];
@@ -691,18 +811,47 @@ function buildOptions(occurrence) {
     if (senseIndex === occurrence.senseIndex) continue;
     candidates.push({ ...entry.senses[senseIndex], wordIndex: occurrence.wordIndex, senseIndex });
   }
-  candidates.sort(() => Math.random() - 0.5);
-  const distractors = candidates.slice(0, 3);
+  const preferred = [];
+  if (occurrence.documentId.startsWith("conf-")) {
+    const previous = getAttempts("similar")[occurrence.id];
+    const previousSense = previous && getWord(previous.wordIndex)?.senses[previous.senseIndex];
+    if (previousSense && (previous.wordIndex !== occurrence.wordIndex || previous.senseIndex !== occurrence.senseIndex)) {
+      const key = `${previous.wordIndex}:${previous.senseIndex}`;
+      preferred.push({ ...previousSense, wordIndex: previous.wordIndex, senseIndex: previous.senseIndex });
+      selected.add(key);
+    }
+  }
+  if (!stableSimilar) candidates.sort(() => Math.random() - 0.5);
+  const distractors = [...preferred, ...candidates.filter((item) => !selected.has(`${item.wordIndex}:${item.senseIndex}`)).slice(0, 3 - preferred.length)];
   distractors.forEach((item) => selected.add(`${item.wordIndex}:${item.senseIndex}`));
+
+  if (distractors.length < 3 && occurrence.documentId.startsWith("conf-")) {
+    const groupDocument = state.similarDocuments.get(occurrence.documentId);
+    const wordIndices = [...new Set(documentOccurrences(groupDocument).map((item) => item.wordIndex))];
+    for (const wordIndex of stableSimilar ? wordIndices : shuffle(wordIndices)) {
+      if (distractors.length >= 3) break;
+      if (wordIndex === occurrence.wordIndex) continue;
+      const item = getWord(wordIndex);
+      const senseIndices = item.senses.map((_, index) => index);
+      for (const senseIndex of stableSimilar ? senseIndices : shuffle(senseIndices)) {
+        if (distractors.length >= 3) break;
+        const key = `${wordIndex}:${senseIndex}`;
+        const sense = item.senses[senseIndex];
+        if (selected.has(key) || sense.gloss === correct.gloss) continue;
+        distractors.push({ ...sense, wordIndex, senseIndex });
+        selected.add(key);
+      }
+    }
+  }
 
   if (distractors.length < 3) {
     const words = state.library.words;
-    const start = Math.floor(Math.random() * words.length);
+    const start = stableSimilar ? 0 : Math.floor(Math.random() * words.length);
     for (let offset = 0; offset < words.length && distractors.length < 3; offset += 1) {
       const wordIndex = (start + offset) % words.length;
       if (wordIndex === occurrence.wordIndex) continue;
       const item = words[wordIndex];
-      const senseIndex = Math.floor(Math.random() * item.senses.length);
+      const senseIndex = stableSimilar ? 0 : Math.floor(Math.random() * item.senses.length);
       const key = `${wordIndex}:${senseIndex}`;
       if (selected.has(key)) continue;
       const sense = item.senses[senseIndex];
@@ -711,7 +860,10 @@ function buildOptions(occurrence) {
       selected.add(key);
     }
   }
-  return shuffle([correct, ...distractors]);
+  const result = shuffle([correct, ...distractors]);
+  return occurrence.documentId.startsWith("conf-")
+    ? result.sort((left, right) => left.wordIndex - right.wordIndex || left.senseIndex - right.senseIndex)
+    : result;
 }
 
 function shuffle(items) {
@@ -748,14 +900,14 @@ function answerQuiz(optionIndex) {
       wordIndex: occurrence.wordIndex,
       senseIndex: occurrence.senseIndex,
       articleId: previous?.articleId || documentId,
-      sentence: previous?.sentence || occurrence.sentence,
+      sentence: previous?.sentence || (mode === "similar" ? occurrence.contextSentence || occurrence.sentence : occurrence.sentence),
     };
   } else if (previous) {
     previous.latestCorrect = true;
     previous.lastAt = now;
   }
   state.activeQuiz.answered = true;
-  saveProgress();
+  saveModeProgress(mode);
   openQuiz(occurrenceId, documentId);
   state.refreshAfterQuiz = true;
 }
@@ -936,6 +1088,32 @@ function exportMistakes(mode) {
   showToast(`已导出 ${groups.length} 个错词`);
 }
 
+function finishQuizClose() {
+  const quiz = state.activeQuiz;
+  if (!quiz) return;
+  state.activeQuiz = null;
+  if (state.refreshAfterQuiz) {
+    state.refreshAfterQuiz = false;
+    renderRoute();
+  }
+  setTimeout(() => {
+    window.scrollTo({ top: quiz.scrollY, behavior: "instant" });
+    const target = [...document.querySelectorAll('[data-action="quiz"]')]
+      .find((button) => button.dataset.id === quiz.occurrenceId);
+    if (!target) return;
+    const rect = target.getBoundingClientRect();
+    if (rect.top < 80 || rect.bottom > window.innerHeight - 20) {
+      target.scrollIntoView({ behavior: "instant", block: "center" });
+    }
+    target.focus({ preventScroll: true });
+  });
+}
+
+function closeQuizDialog() {
+  finishQuizClose();
+  quizDialog.close();
+}
+
 function askConfirm(title, message, confirmText = "确认") {
   document.querySelector("#confirm-title").textContent = title;
   document.querySelector("#confirm-message").textContent = message;
@@ -988,13 +1166,24 @@ app.addEventListener("click", async (event) => {
   if (!button) return;
   const { action, document: documentId, filter, direction, mode } = button.dataset;
   if (action === "filter") {
-    state.progress.filters[documentId] = filter;
-    setPage(documentId, filter, 1);
+    if (documentId.startsWith("conf-")) {
+      state.similarProgress.filters[documentId] = filter;
+      setSimilarPage(documentId, filter, 1);
+    } else {
+      state.progress.filters[documentId] = filter;
+      setPage(documentId, filter, 1);
+    }
     renderRoute();
   } else if (action === "page") {
-    const key = getPageKey(documentId, filter);
-    const nextPage = (state.progress.pages[key] || 1) + Number(direction);
-    setPage(documentId, filter, Math.max(1, nextPage));
+    if (documentId.startsWith("conf-")) {
+      const key = getSimilarPageKey(documentId, filter);
+      const nextPage = (state.similarProgress.pages[key] || 1) + Number(direction);
+      setSimilarPage(documentId, filter, Math.max(1, nextPage));
+    } else {
+      const key = getPageKey(documentId, filter);
+      const nextPage = (state.progress.pages[key] || 1) + Number(direction);
+      setPage(documentId, filter, Math.max(1, nextPage));
+    }
     renderRoute();
     document.querySelector(".reading-toolbar")?.scrollIntoView({ behavior: "smooth", block: "start" });
   } else if (action === "mistake-tab") {
@@ -1007,6 +1196,12 @@ app.addEventListener("click", async (event) => {
     await clearMistakes(mode);
   } else if (action === "review-mistakes") {
     reviewMistakes(mode);
+  } else if (action === "export-similar-mistakes") {
+    exportSimilarMistakes();
+  } else if (action === "clear-similar-mistakes") {
+    await clearSimilarMistakes();
+  } else if (action === "review-similar-mistakes") {
+    reviewSimilarMistakes();
   } else if (action === "library-page") {
     state.progress.libraryPage += Number(direction);
     saveProgress();
@@ -1056,30 +1251,18 @@ document.querySelector("#quiz-retry").addEventListener("click", () => {
   delete getAttempts(quiz.mode)[quiz.occurrenceId];
   const mistake = getMistakes(quiz.mode)[quiz.occurrenceId];
   if (mistake) mistake.latestCorrect = false;
-  saveProgress();
+  saveModeProgress(quiz.mode);
   openQuiz(quiz.occurrenceId, quiz.documentId);
   state.refreshAfterQuiz = true;
 });
 
-quizDialog.addEventListener("close", () => {
-  const quiz = state.activeQuiz;
-  state.activeQuiz = null;
-  if (state.refreshAfterQuiz) {
-    state.refreshAfterQuiz = false;
-    renderRoute();
-  }
-  if (!quiz) return;
-  setTimeout(() => {
-    window.scrollTo({ top: quiz.scrollY, behavior: "instant" });
-    const target = [...document.querySelectorAll('[data-action="quiz"]')]
-      .find((button) => button.dataset.id === quiz.occurrenceId);
-    if (!target) return;
-    const rect = target.getBoundingClientRect();
-    if (rect.top < 80 || rect.bottom > window.innerHeight - 20) {
-      target.scrollIntoView({ behavior: "instant", block: "center" });
-    }
-    target.focus({ preventScroll: true });
-  });
+quizDialog.addEventListener("close", finishQuizClose);
+new MutationObserver(() => {
+  if (!quizDialog.open) finishQuizClose();
+}).observe(quizDialog, { attributes: true, attributeFilter: ["open"] });
+quizDialog.addEventListener("cancel", (event) => {
+  event.preventDefault();
+  closeQuizDialog();
 });
 
 document.querySelector(".skip-link").addEventListener("click", (event) => {
@@ -1090,7 +1273,10 @@ document.querySelector(".skip-link").addEventListener("click", (event) => {
 document.querySelector("#help-button").addEventListener("click", () => helpDialog.showModal());
 
 document.querySelectorAll("[data-close-dialog]").forEach((button) => {
-  button.addEventListener("click", () => button.closest("dialog").close());
+  button.addEventListener("click", () => {
+    if (button.closest("#quiz-dialog")) closeQuizDialog();
+    else button.closest("dialog").close();
+  });
 });
 
 document.querySelector("#confirm-ok").addEventListener("click", () => {
@@ -1111,10 +1297,12 @@ confirmDialog.addEventListener("close", () => {
     if (event.target === dialog) {
       const rect = dialog.getBoundingClientRect();
       const inside = event.clientX >= rect.left && event.clientX <= rect.right && event.clientY >= rect.top && event.clientY <= rect.bottom;
-      if (!inside) dialog.close();
+      if (!inside) {
+        if (dialog === quizDialog) closeQuizDialog();
+        else dialog.close();
+      }
     }
   });
 });
 
 window.addEventListener("hashchange", renderRoute);
-loadData();
