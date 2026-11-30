@@ -104,11 +104,12 @@ function renderIeltsReadingPage(document) {
     <section class="memory-tips" aria-labelledby="ielts-tips-title"><h2 id="ielts-tips-title">分组学习提示</h2><ul>${document.memoryTips.map((tip) => `<li>${escapeHtml(tip)}</li>`).join("")}</ul></section>
     ${missing.length ? `<div class="similar-source-note compact"><strong>无 PDF 释义</strong><p>${missing.map((word) => escapeHtml(word)).join("、")}：原 PDF 没有可读词义，保留在本组词条中，不参与测验。</p></div>` : ""}
     <div class="reading-toolbar">
+      ${recitationButton()}
       <div class="segmented" aria-label="筛选词义">${[["all", "全部"], ["unanswered", "未作答"], ["wrong", "错题"]].map(([value, label]) => `<button class="${filter === value ? "active" : ""}" aria-pressed="${filter === value}" data-action="filter" data-filter="${value}" data-document="${document.id}">${label}</button>`).join("")}</div>
       <div class="reading-progress"><span>${stats.attempted} / ${stats.total} 词义</span><div class="progress-track"><span style="width:${stats.percent}%"></span></div><span>${stats.percent}%</span></div>
     </div>
     <article class="article-body">
-      <div class="article-intro"><span class="article-number">READ · CHOOSE · REMEMBER</span><h2>${escapeHtml(document.titleEn)}</h2><p class="intro-en">${escapeHtml(document.subtitle)}</p><p class="intro-note">每组语境至少混合两个不同目标词。点击虚线单词，选择它在句中的 PDF 词义。</p></div>
+      <div class="article-intro"><span class="article-number">READ · CHOOSE · REMEMBER</span><h2>${escapeHtml(document.titleEn)}</h2><p class="intro-en">${escapeHtml(document.subtitle)}</p><p class="intro-note">点击虚线单词选择 PDF 词义；开启背诵模式可查看紧贴英文下方的中文译文。</p></div>
       ${passageHtml}
       ${paragraphs.length > PAGE_SIZE ? `<nav class="pagination" aria-label="文章分页"><button data-action="page" data-direction="-1" data-document="${document.id}" data-filter="${filter}" ${page === 1 ? "disabled" : ""} aria-label="上一页">${icon("left")}</button><span>第 ${page} / ${totalPages} 页</span><button data-action="page" data-direction="1" data-document="${document.id}" data-filter="${filter}" ${page === totalPages ? "disabled" : ""} aria-label="下一页">${icon("right")}</button></nav>` : ""}
     </article>

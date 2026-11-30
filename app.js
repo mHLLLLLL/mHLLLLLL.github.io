@@ -3,6 +3,7 @@
 const STORAGE_KEY = "wordscape.progress.v1";
 const SIMILAR_STORAGE_KEY = "wordscape.similar.v1";
 const IELTS_STORAGE_KEY = "wordscape.ielts.v1";
+const RECITATION_STORAGE_KEY = "wordscape.recitation.v1";
 const PAGE_SIZE = 16;
 const LIBRARY_PAGE_SIZE = 50;
 
@@ -34,6 +35,7 @@ const state = {
   progress: loadProgress(),
   similarProgress: loadSimilarProgress(),
   ieltsProgress: loadIeltsProgress(),
+  recitationEnabled: loadRecitationPreference(),
   occurrenceMap: new Map(),
   activeQuiz: null,
   refreshAfterQuiz: false,
@@ -217,6 +219,38 @@ function loadIeltsProgress() {
   }
 }
 
+function loadRecitationPreference() {
+  try {
+    return localStorage.getItem(RECITATION_STORAGE_KEY) !== "off";
+  } catch {
+    return true;
+  }
+}
+
+function saveRecitationPreference() {
+  try {
+    localStorage.setItem(RECITATION_STORAGE_KEY, state.recitationEnabled ? "on" : "off");
+  } catch {
+    showToast("浏览器存储空间不足，背诵模式设置未能保存");
+  }
+}
+
+function syncRecitationState() {
+  app.classList.toggle("recitation-off", !state.recitationEnabled);
+  document.querySelectorAll('[data-action="recitation"]').forEach((button) => {
+    button.setAttribute("aria-pressed", String(state.recitationEnabled));
+    button.classList.toggle("active", state.recitationEnabled);
+    const status = button.querySelector(".recitation-status");
+    if (status) status.textContent = state.recitationEnabled ? "开" : "关";
+  });
+}
+
+function recitationButton() {
+  return `<button class="recitation-toggle ${state.recitationEnabled ? "active" : ""}" data-action="recitation" aria-pressed="${state.recitationEnabled}" title="在英文句子下方显示中文翻译，并标记目标词义">
+    ${icon("book")}<span>背诵模式</span><span class="recitation-status">${state.recitationEnabled ? "开" : "关"}</span>
+  </button>`;
+}
+
 function saveProgress() {
   try {
     localStorage.setItem(STORAGE_KEY, JSON.stringify(state.progress));
@@ -344,7 +378,7 @@ function renderLoadingError(error) {
 }
 
 async function fetchJson(path) {
-  const response = await fetch(path);
+  const response = await fetch(path, { cache: "no-store" });
   if (!response.ok) throw new Error(path);
   return response.json();
 }
@@ -749,6 +783,19 @@ function findTargetPosition(sentence, word) {
   return -1;
 }
 
+function renderSentenceTranslation(mixed, documentId, visibleIds) {
+  const parts = Array.isArray(mixed.translationParts) ? mixed.translationParts : [];
+  if (!parts.length) return "";
+  return `<span class="sentence-translation" lang="zh-CN">${parts.map((part) => {
+    const text = typeof part.text === "string" ? part.text : "";
+    if (!part.occurrenceId || !visibleIds.has(part.occurrenceId)) return escapeHtml(text);
+    const occurrence = getOccurrence(part.occurrenceId);
+    const entry = occurrence ? getWord(occurrence.wordIndex, documentId) : null;
+    const label = entry?.word || "目标词";
+    return `${escapeHtml(text)}<span class="translation-target" data-translation-for="${occurrence.id}" title="对应英文 ${escapeHtml(label)}">${escapeHtml(part.text)}</span>`;
+  }).join("")}</span>`;
+}
+
 function renderMixedSentence(mixed, mode, documentId, visibleIds) {
   const sentence = mixed.sentence;
   const targets = [];
@@ -770,7 +817,7 @@ function renderMixedSentence(mixed, mode, documentId, visibleIds) {
       notes.push(`<span class="sense-note ${attempt.correct ? "" : "wrong"}">${attempt.correct ? "✓" : "✕"} ${escapeHtml(entry.word)} · ${escapeHtml(sense.pos)} ${escapeHtml(sense.gloss)}</span>`);
     }
   }
-  if (!targets.length && !notes.length) return "";
+  if (!targets.length && !notes.length && !(Array.isArray(mixed.translationParts) && mixed.translationParts.length)) return "";
   targets.sort((left, right) => left.start - right.start);
   let html = "";
   let cursor = 0;
@@ -783,7 +830,8 @@ function renderMixedSentence(mixed, mode, documentId, visibleIds) {
     cursor = target.start + target.text.length;
   }
   html += escapeHtml(sentence.slice(cursor));
-  return `<span class="sentence">${html}${notes.join("")}</span>`;
+  const translation = renderSentenceTranslation(mixed, documentId, visibleIds);
+  return `<span class="sentence-block"><span class="sentence">${html}</span>${translation}${notes.join("")}</span>`;
 }
 
 function renderReadingPage(document, mode, navName) {
@@ -850,6 +898,7 @@ function renderReadingPage(document, mode, navName) {
       </section>` : ""}
 
     <div class="reading-toolbar">
+      ${recitationButton()}
       <div class="segmented" aria-label="筛选词义">
         ${[["all", "全部"], ["unanswered", "未作答"], ["wrong", "错题"]].map(([value, label]) => `<button class="${filter === value ? "active" : ""}" aria-pressed="${filter === value}" data-action="filter" data-filter="${value}" data-document="${document.id}">${label}</button>`).join("")}
       </div>
@@ -861,7 +910,7 @@ function renderReadingPage(document, mode, navName) {
         <span class="article-number">${isTest ? "THE COMPLETE READING" : `READING ${String(document.index + 1).padStart(2, "0")}`}</span>
         <h2>${isTest ? "The Complete Reading" : escapeHtml(document.titleEn)}</h2>
         <p class="intro-en">${isTest ? "Every word, every tested meaning." : escapeHtml(document.subtitle)}</p>
-        <p class="intro-note">点击虚线单词，选择它在这句话中的意思。作答后显示完整释义。</p>
+        <p class="intro-note">点击虚线单词，选择它在这句话中的意思。开启背诵模式可查看下方译文与词义标记。</p>
       </div>
       ${passageHtml}
       ${paragraphs.length > pageSize ? `
@@ -880,7 +929,16 @@ function openQuiz(occurrenceId, documentId) {
   const mode = documentId === "all-words" ? "test" : documentId.startsWith("conf-") ? "similar" : documentId.startsWith("ielts-") ? "ielts" : "study";
   const attempt = getAttempts(mode)[occurrenceId];
   const sense = entry.senses[occurrence.senseIndex];
-  state.activeQuiz = { occurrenceId, documentId, mode, answered: Boolean(attempt), scrollY: window.scrollY };
+  const previousQuiz = state.activeQuiz;
+  const sameQuiz = previousQuiz?.occurrenceId === occurrenceId && previousQuiz.documentId === documentId;
+  state.activeQuiz = {
+    occurrenceId,
+    documentId,
+    mode,
+    answered: Boolean(attempt),
+    scrollY: sameQuiz ? previousQuiz.scrollY : window.scrollY,
+    anchor: sameQuiz ? previousQuiz.anchor : captureQuizAnchor(occurrenceId),
+  };
   state.refreshAfterQuiz = false;
 
   document.querySelector("#quiz-context").textContent = mode === "test" ? "全词测试 · 独立记录" : mode === "similar" ? "形近词分组 · 独立记录" : mode === "ielts" ? "雅思词汇 · 独立记录" : "文章背诵";
@@ -1213,25 +1271,66 @@ function restoreScroll(position) {
   window.scrollTo({ top: position, behavior: "instant" });
 }
 
-function finishQuizClose() {
+function findQuizTarget(quiz) {
+  if (!quiz) return null;
+  const ids = [quiz.occurrenceId, ...(quiz.anchor?.fallbackIds || [])];
+  for (const id of ids) {
+    const target = [...document.querySelectorAll('[data-action="quiz"]')]
+      .find((button) => button.dataset.id === id);
+    if (target) return target;
+  }
+  return null;
+}
+
+function focusQuizTarget(quiz) {
+  findQuizTarget(quiz)?.focus({ preventScroll: true });
+}
+
+function captureQuizAnchor(occurrenceId) {
+  const buttons = [...document.querySelectorAll('[data-action="quiz"]')];
+  const index = buttons.findIndex((button) => button.dataset.id === occurrenceId);
+  if (index < 0) return null;
+  return {
+    occurrenceId,
+    offset: buttons[index].getBoundingClientRect().top,
+    fallbackIds: [
+      ...buttons.slice(index + 1, index + 9).map((button) => button.dataset.id),
+      ...buttons.slice(Math.max(0, index - 8), index).reverse().map((button) => button.dataset.id),
+    ],
+  };
+}
+
+function restoreQuizPosition(quiz) {
+  const target = findQuizTarget(quiz);
+  if (target && quiz.anchor) {
+    const targetTop = target.getBoundingClientRect().top + window.scrollY;
+    restoreScroll(Math.max(0, targetTop - quiz.anchor.offset));
+    return;
+  }
+  restoreScroll(quiz.scrollY);
+}
+
+async function finishQuizClose() {
   const quiz = state.activeQuiz;
   if (!quiz) return;
   state.activeQuiz = null;
-  if (state.refreshAfterQuiz) {
-    state.refreshAfterQuiz = false;
-    renderRoute();
+  if (quizDialog.open) quizDialog.close();
+  try {
+    if (state.refreshAfterQuiz) {
+      state.refreshAfterQuiz = false;
+      await renderRoute();
+    }
+  } finally {
+    restoreQuizPosition(quiz);
+    requestAnimationFrame(() => {
+      restoreQuizPosition(quiz);
+      focusQuizTarget(quiz);
+    });
   }
-  restoreScroll(quiz.scrollY);
-  setTimeout(() => {
-    const target = [...document.querySelectorAll('[data-action="quiz"]')]
-      .find((button) => button.dataset.id === quiz.occurrenceId);
-    target?.focus({ preventScroll: true });
-  }, 0);
 }
 
 function closeQuizDialog() {
-  finishQuizClose();
-  quizDialog.close();
+  return finishQuizClose();
 }
 
 function askConfirm(title, message, confirmText = "确认") {
@@ -1285,7 +1384,11 @@ app.addEventListener("click", async (event) => {
   const button = event.target.closest("[data-action]");
   if (!button) return;
   const { action, document: documentId, filter, direction, mode } = button.dataset;
-  if (action === "filter") {
+  if (action === "recitation") {
+    state.recitationEnabled = !state.recitationEnabled;
+    saveRecitationPreference();
+    syncRecitationState();
+  } else if (action === "filter") {
     if (documentId.startsWith("conf-")) {
       state.similarProgress.filters[documentId] = filter;
       setSimilarPage(documentId, filter, 1);
@@ -1439,3 +1542,4 @@ confirmDialog.addEventListener("close", () => {
 });
 
 window.addEventListener("hashchange", renderRoute);
+syncRecitationState();

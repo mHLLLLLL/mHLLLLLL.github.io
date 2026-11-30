@@ -112,11 +112,12 @@ function renderSimilarReadingPage(document) {
     ${document.unmatchedWords.length ? `<div class="similar-source-note compact"><strong>PDF 未收录</strong><p>${document.unmatchedWords.map((item) => `${escapeHtml(item.sourceWord)}：${escapeHtml(item.reason)}`).join("；")}。这些词不参与测验。</p></div>` : ""}
     ${document.corrections.length ? `<div class="similar-source-note compact"><strong>源表校正</strong><p>${document.corrections.map((item) => `${escapeHtml(item.sourceWord)} 按 PDF 校正为 ${escapeHtml(item.pdfWord)}`).join("；")}。</p></div>` : ""}
     <div class="reading-toolbar">
+      ${recitationButton()}
       <div class="segmented" aria-label="筛选词义">${[["all", "全部"], ["unanswered", "未作答"], ["wrong", "错题"]].map(([value, label]) => `<button class="${filter === value ? "active" : ""}" aria-pressed="${filter === value}" data-action="filter" data-filter="${value}" data-document="${document.id}">${label}</button>`).join("")}</div>
       <div class="reading-progress"><span>${stats.attempted} / ${stats.total} 词义</span><div class="progress-track"><span style="width:${stats.percent}%"></span></div><span>${stats.percent}%</span></div>
     </div>
     <article class="article-body">
-      <div class="article-intro"><span class="article-number">COMPARE · CONTRAST · REMEMBER</span><h2>${escapeHtml(document.titleEn)}</h2><p class="intro-en">${escapeHtml(document.subtitle)}</p><p class="intro-note">每组语境至少混合两个不同目标词。点击虚线单词，选择它在句中的 PDF 词义。</p></div>
+      <div class="article-intro"><span class="article-number">COMPARE · CONTRAST · REMEMBER</span><h2>${escapeHtml(document.titleEn)}</h2><p class="intro-en">${escapeHtml(document.subtitle)}</p><p class="intro-note">每组语境至少混合两个不同目标词。点击虚线单词选择 PDF 词义；背诵模式会在下方显示译文。</p></div>
       ${passageHtml}
       ${paragraphs.length > PAGE_SIZE ? `<nav class="pagination" aria-label="文章分页"><button data-action="page" data-direction="-1" data-document="${document.id}" data-filter="${filter}" ${page === 1 ? "disabled" : ""} aria-label="上一页">${icon("left")}</button><span>第 ${page} / ${totalPages} 页</span><button data-action="page" data-direction="1" data-document="${document.id}" data-filter="${filter}" ${page === totalPages ? "disabled" : ""} aria-label="下一页">${icon("right")}</button></nav>` : ""}
     </article>
